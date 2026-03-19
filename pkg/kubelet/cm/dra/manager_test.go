@@ -1189,6 +1189,116 @@ func TestPrepareResourcesWithPreparedAndNewClaim(t *testing.T) {
 	}
 }
 
+func TestPrepareResourcesRollsBackPartialSuccess(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	fakeKubeClient := fake.NewSimpleClientset()
+
+	manager, err := NewManager(tCtx.Logger(), fakeKubeClient, t.TempDir())
+	require.NoError(t, err)
+	manager.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+
+	firstClaimName := claimName
+	secondClaimName := fmt.Sprintf("%s-second", claimName)
+	pod := genTestPodWithClaims(firstClaimName, secondClaimName)
+	firstClaim := genTestClaim(firstClaimName, driverName, deviceName, string(pod.UID))
+	secondClaim := genTestClaim(secondClaimName, driverName, deviceName, string(pod.UID))
+
+	_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, firstClaim, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, secondClaim, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	resp := &drapb.NodePrepareResourcesResponse{
+		Claims: map[string]*drapb.NodePrepareResourceResponse{
+			string(firstClaim.UID): {
+				Devices: []*drapb.Device{
+					{
+						PoolName:     poolName,
+						DeviceName:   deviceName,
+						RequestNames: []string{requestName},
+						CdiDeviceIds: []string{cdiID},
+					},
+				},
+			},
+		},
+	}
+	draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, resp, nil, nil)
+	require.NoError(t, err)
+	defer draServerInfo.teardownFn()
+
+	plg := manager.GetWatcherHandler()
+	require.NoError(t, plg.RegisterPlugin(driverName, draServerInfo.socketName, []string{drapb.DRAPluginService}, nil))
+
+	err = manager.PrepareResources(tCtx, pod)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "NodePrepareResources skipped 1 ResourceClaims")
+	assert.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load())
+	assert.Equal(t, uint32(1), draServerInfo.server.unprepareResourceCalls.Load())
+	assert.False(t, manager.cache.contains(firstClaimName, namespace))
+	assert.False(t, manager.cache.contains(secondClaimName, namespace))
+	assert.False(t, manager.PodMightNeedToUnprepareResources(pod.UID))
+}
+
+func TestPrepareResourcesFailureRollsBackPreparedClaimReference(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	fakeKubeClient := fake.NewSimpleClientset()
+
+	manager, err := NewManager(tCtx.Logger(), fakeKubeClient, t.TempDir())
+	require.NoError(t, err)
+	manager.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+
+	preparedClaimName := claimName
+	failingClaimName := fmt.Sprintf("%s-failing", claimName)
+	pod := genTestPodWithClaims(preparedClaimName, failingClaimName)
+	preparedClaim := genTestClaim(preparedClaimName, driverName, deviceName, string(pod.UID))
+	failingClaim := genTestClaim(failingClaimName, driverName, deviceName, string(pod.UID))
+	_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, preparedClaim, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, failingClaim, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	manager.cache.add(&ClaimInfo{
+		ClaimInfoState: state.ClaimInfoState{
+			ClaimUID:  preparedClaim.UID,
+			ClaimName: preparedClaimName,
+			Namespace: namespace,
+			PodUIDs:   sets.New[string](string(pod.UID)),
+			DriverState: map[string]state.DriverState{
+				driverName: {
+					Devices: []state.Device{{
+						PoolName:     poolName,
+						DeviceName:   deviceName,
+						RequestNames: []string{requestName},
+						CDIDeviceIDs: []string{cdiID},
+					}},
+				},
+			},
+		},
+		prepared: true,
+	})
+
+	resp := &drapb.NodePrepareResourcesResponse{
+		Claims: map[string]*drapb.NodePrepareResourceResponse{
+			string(failingClaim.UID): {Error: "intentional prepare failure"},
+		},
+	}
+	draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, resp, nil, nil)
+	require.NoError(t, err)
+	defer draServerInfo.teardownFn()
+
+	plg := manager.GetWatcherHandler()
+	require.NoError(t, plg.RegisterPlugin(driverName, draServerInfo.socketName, []string{drapb.DRAPluginService}, nil))
+
+	err = manager.PrepareResources(tCtx, pod)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "intentional prepare failure")
+	assert.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load())
+	assert.Equal(t, uint32(1), draServerInfo.server.unprepareResourceCalls.Load())
+	assert.False(t, manager.cache.contains(preparedClaimName, namespace))
+	assert.False(t, manager.cache.contains(failingClaimName, namespace))
+	assert.False(t, manager.PodMightNeedToUnprepareResources(pod.UID))
+}
+
 func TestUnprepareResources(t *testing.T) {
 	fakeKubeClient := fake.NewSimpleClientset()
 	for _, test := range []struct {

@@ -241,6 +241,9 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 	logger = klog.LoggerWithValues(logger, "pod", klog.KObj(pod))
 	batches := make(map[*draplugin.DRAPlugin][]*drapb.Claim)
 	resourceClaims := make(map[types.UID]*resourceapi.ResourceClaim)
+	preparedDevices := make(map[types.UID]map[string][]state.Device)
+	newClaimNames := sets.New[string]()
+	rollbackClaimNames := sets.New[string]()
 
 	// Do a validation pass *without* changing the claim info cache.
 	// If anything goes wrong, we don't proceed. This has the advantage
@@ -364,9 +367,11 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 
 			// If this claim is already prepared, continue preparing for any remaining claims.
 			if claimInfo.isPrepared() {
+				rollbackClaimNames.Insert(resourceClaim.Name)
 				logger.V(5).Info("Resources already prepared", "podClaim", podClaim.Name, "claim", klog.KObj(resourceClaim))
 				continue
 			}
+			newClaimNames.Insert(resourceClaim.Name)
 
 			// This saved claim will be used to update ClaimInfo cache
 			// after NodePrepareResources GRPC succeeds
@@ -400,41 +405,36 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 		response, err := plugin.NodePrepareResources(ctx, &drapb.NodePrepareResourcesRequest{Claims: claims})
 		if err != nil {
 			// General error unrelated to any particular claim.
-			return fmt.Errorf("NodePrepareResources: %w", err)
+			return m.wrapPrepareRollbackError(ctx, pod, fmt.Errorf("NodePrepareResources: %w", err), rollbackClaimNames, newClaimNames)
 		}
 		for claimUID, result := range response.Claims {
 			reqClaim := lookupClaimRequest(claims, claimUID)
 			if reqClaim == nil {
-				return fmt.Errorf("NodePrepareResources returned result for unknown claim UID %s", claimUID)
+				return m.wrapPrepareRollbackError(ctx, pod, fmt.Errorf("NodePrepareResources returned result for unknown claim UID %s", claimUID), rollbackClaimNames, newClaimNames)
 			}
 			if result.GetError() != "" {
-				return fmt.Errorf("NodePrepareResources failed for ResourceClaim %s: %s", reqClaim.Name, result.Error)
+				return m.wrapPrepareRollbackError(ctx, pod, fmt.Errorf("NodePrepareResources failed for ResourceClaim %s: %s", reqClaim.Name, result.Error), rollbackClaimNames, newClaimNames)
 			}
 
 			claim := resourceClaims[types.UID(claimUID)]
-
-			// Add the prepared CDI devices to the claim info
-			err := m.cache.withLock(logger, func() error {
-				info, exists := m.cache.get(claim.Name, claim.Namespace)
-				if !exists {
-					return fmt.Errorf("internal error: unable to get claim info for ResourceClaim %s in namespace %s", claim.Name, claim.Namespace)
-				}
-				for _, device := range result.GetDevices() {
-					info.addDevice(plugin.DriverName(), state.Device{PoolName: device.PoolName,
-						DeviceName: device.DeviceName, ShareID: (*types.UID)(device.ShareId),
-						RequestNames: device.RequestNames, CDIDeviceIDs: device.CdiDeviceIds})
-				}
-				return nil
-			})
-			if err != nil {
-				// No wrapping, this is the error above.
-				return err
+			rollbackClaimNames.Insert(claim.Name)
+			if preparedDevices[claim.UID] == nil {
+				preparedDevices[claim.UID] = make(map[string][]state.Device)
+			}
+			for _, device := range result.GetDevices() {
+				preparedDevices[claim.UID][plugin.DriverName()] = append(preparedDevices[claim.UID][plugin.DriverName()], state.Device{
+					PoolName:     device.PoolName,
+					DeviceName:   device.DeviceName,
+					ShareID:      (*types.UID)(device.ShareId),
+					RequestNames: device.RequestNames,
+					CDIDeviceIDs: device.CdiDeviceIds,
+				})
 			}
 		}
 
 		unfinished := len(claims) - len(response.Claims)
 		if unfinished != 0 {
-			return fmt.Errorf("NodePrepareResources skipped %d ResourceClaims", unfinished)
+			return m.wrapPrepareRollbackError(ctx, pod, fmt.Errorf("NodePrepareResources skipped %d ResourceClaims", unfinished), rollbackClaimNames, newClaimNames)
 		}
 	}
 
@@ -445,6 +445,11 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 			info, exists := m.cache.get(claim.Name, claim.Namespace)
 			if !exists {
 				return fmt.Errorf("internal error: unable to get claim info for ResourceClaim %s in namespace %s", claim.Name, claim.Namespace)
+			}
+			for driverName, devices := range preparedDevices[claim.UID] {
+				for _, device := range devices {
+					info.addDevice(driverName, device)
+				}
 			}
 			info.setPrepared()
 		}
@@ -463,6 +468,48 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 	}
 
 	return nil
+}
+
+func (m *Manager) wrapPrepareRollbackError(ctx context.Context, pod *v1.Pod, prepareErr error, rollbackClaimNames, newClaimNames sets.Set[string]) error {
+	if rollbackErr := m.rollbackPrepareResources(ctx, pod.UID, pod.Namespace, rollbackClaimNames, newClaimNames); rollbackErr != nil {
+		return errors.Join(prepareErr, fmt.Errorf("roll back partially prepared resources: %w", rollbackErr))
+	}
+	return prepareErr
+}
+
+func (m *Manager) rollbackPrepareResources(ctx context.Context, podUID types.UID, namespace string, rollbackClaimNames, newClaimNames sets.Set[string]) error {
+	var errs []error
+
+	if len(rollbackClaimNames) > 0 {
+		if err := m.unprepareResources(ctx, podUID, namespace, sets.List(rollbackClaimNames)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	revertOnlyClaimNames := newClaimNames.Difference(rollbackClaimNames)
+	if len(revertOnlyClaimNames) > 0 {
+		logger := klog.FromContext(ctx).WithName("dra-manager")
+		if err := m.cache.withLock(logger, func() error {
+			for claimName := range revertOnlyClaimNames {
+				claimInfo, exists := m.cache.get(claimName, namespace)
+				if !exists {
+					continue
+				}
+				claimInfo.deletePodReference(podUID)
+				if len(claimInfo.PodUIDs) == 0 && !claimInfo.isPrepared() {
+					m.cache.delete(claimName, namespace)
+				}
+			}
+			if err := m.cache.syncToCheckpoint(); err != nil {
+				return fmt.Errorf("checkpoint ResourceClaim state: %w", err)
+			}
+			return nil
+		}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 func lookupClaimRequest(claims []*drapb.Claim, claimUID string) *drapb.Claim {
