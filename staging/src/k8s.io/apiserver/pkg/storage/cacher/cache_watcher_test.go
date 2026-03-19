@@ -77,6 +77,55 @@ func TestCacheWatcherCleanupNotBlockedByResult(t *testing.T) {
 	}
 }
 
+// verifies the cacheWatcher.processInterval goroutine exits if the request
+// context is canceled while initial events are blocked on the result channel.
+func TestCacheWatcherCleanupOnContextCancelDuringInitialEvents(t *testing.T) {
+	var lock sync.RWMutex
+	var w *cacheWatcher
+	count := 0
+	filter := func(string, labels.Set, fields.Set, runtime.Object) bool { return true }
+	forget := func(drainWatcher bool) {
+		lock.Lock()
+		defer lock.Unlock()
+		count++
+		w.setDrainInputBufferLocked(drainWatcher)
+		w.stopLocked()
+	}
+	initEvents := []*watchCacheEvent{
+		{Object: &v1.Pod{}},
+	}
+	w = newCacheWatcher(0, filter, forget, storage.APIObjectVersioner{}, time.Now(), false, schema.GroupResource{Resource: "pods"}, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	go w.processInterval(ctx, intervalFromEvents(initEvents), 0)
+
+	if err := wait.PollUntilContextTimeout(context.Background(), 10*time.Millisecond, time.Second, true, func(_ context.Context) (bool, error) {
+		lock.RLock()
+		defer lock.RUnlock()
+		return count == 0, nil
+	}); err != nil {
+		t.Fatalf("expected the watcher to still be blocked before canceling the context: %v", err)
+	}
+
+	cancel()
+
+	select {
+	case _, ok := <-w.ResultChan():
+		if ok {
+			t.Fatal("expected ResultChan to be closed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ResultChan to close after context cancellation")
+	}
+
+	if err := wait.PollUntilContextTimeout(context.Background(), 10*time.Millisecond, 5*time.Second, true, func(_ context.Context) (bool, error) {
+		lock.RLock()
+		defer lock.RUnlock()
+		return count == 1, nil
+	}); err != nil {
+		t.Fatalf("expected forget() to be called once from processInterval cleanup after context cancellation: %v", err)
+	}
+}
+
 func TestCacheWatcherHandlesFiltering(t *testing.T) {
 	filter := func(_ string, _ labels.Set, field fields.Set, _ runtime.Object) bool {
 		return field["spec.nodeName"] == "host"

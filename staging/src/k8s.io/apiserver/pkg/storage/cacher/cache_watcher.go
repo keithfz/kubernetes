@@ -401,7 +401,7 @@ func (c *cacheWatcher) convertToWatchEvent(event *watchCacheEvent) *watch.Event 
 }
 
 // NOTE: sendWatchCacheEvent is assumed to not modify <event> !!!
-func (c *cacheWatcher) sendWatchCacheEvent(event *watchCacheEvent) {
+func (c *cacheWatcher) sendWatchCacheEvent(ctx context.Context, event *watchCacheEvent) {
 	watchEvent := c.convertToWatchEvent(event)
 	if watchEvent == nil {
 		// Watcher is not interested in that object.
@@ -423,6 +423,8 @@ func (c *cacheWatcher) sendWatchCacheEvent(event *watchCacheEvent) {
 	select {
 	case <-c.done:
 		return
+	case <-ctx.Done():
+		return
 	default:
 	}
 
@@ -430,6 +432,7 @@ func (c *cacheWatcher) sendWatchCacheEvent(event *watchCacheEvent) {
 	case c.result <- *watchEvent:
 		c.markBookmarkAfterRvSent(event)
 	case <-c.done:
+	case <-ctx.Done():
 	}
 }
 
@@ -485,7 +488,7 @@ func (c *cacheWatcher) processInterval(ctx context.Context, cacheInterval *watch
 		if event == nil {
 			break
 		}
-		c.sendWatchCacheEvent(event)
+		c.sendWatchCacheEvent(ctx, event)
 
 		// With some events already sent, update resourceVersion so that
 		// events that were buffered and not yet processed won't be delivered
@@ -512,7 +515,7 @@ func (c *cacheWatcher) processInterval(ctx context.Context, cacheInterval *watch
 
 	// send bookmark after sending all events in cacheInterval for watchlist request
 	if cacheInterval.initialEventsEndBookmark != nil {
-		c.sendWatchCacheEvent(cacheInterval.initialEventsEndBookmark)
+		c.sendWatchCacheEvent(ctx, cacheInterval.initialEventsEndBookmark)
 	}
 	c.process(ctx, resourceVersion)
 }
@@ -536,7 +539,7 @@ func (c *cacheWatcher) process(ctx context.Context, resourceVersion uint64) {
 			// or a bookmark event with an RV equal to resourceVersion
 			// if we haven't sent one to the client
 			if event.ResourceVersion > resourceVersion || (event.Type == watch.Bookmark && event.ResourceVersion == resourceVersion && !c.wasBookmarkAfterRvSent()) {
-				c.sendWatchCacheEvent(event)
+				c.sendWatchCacheEvent(ctx, event)
 			}
 		case <-ctx.Done():
 			return
