@@ -91,38 +91,53 @@ func TestCacheWatcherCleanupOnContextCancelDuringInitialEvents(t *testing.T) {
 		w.setDrainInputBufferLocked(drainWatcher)
 		w.stopLocked()
 	}
-	initEvents := []*watchCacheEvent{
-		{Object: &v1.Pod{}},
+	const numInitEvents = bufferSize + 1
+	initEvents := make([]*watchCacheEvent, numInitEvents)
+	for i := range initEvents {
+		initEvents[i] = &watchCacheEvent{Object: &v1.Pod{}}
 	}
+	firstBatchFilled := make(chan struct{})
+	secondBatchStarted := make(chan struct{})
+	allowSecondBatch := make(chan struct{})
+	cacheInterval := newCacheInterval(0, len(initEvents), func(i int) *watchCacheEvent {
+		if i == bufferSize-1 {
+			close(firstBatchFilled)
+		}
+		if i == bufferSize {
+			close(secondBatchStarted)
+			<-allowSecondBatch
+		}
+		return initEvents[i]
+	}, func(int) bool { return true }, 0, &sync.Mutex{})
 	w = newCacheWatcher(0, filter, forget, storage.APIObjectVersioner{}, time.Now(), false, schema.GroupResource{Resource: "pods"}, "")
 	ctx, cancel := context.WithCancel(context.Background())
-	go w.processInterval(ctx, intervalFromEvents(initEvents), 0)
+	processDone := make(chan struct{})
+	go func() {
+		defer close(processDone)
+		w.processInterval(ctx, cacheInterval, 0)
+	}()
 
-	if err := wait.PollUntilContextTimeout(context.Background(), 10*time.Millisecond, time.Second, true, func(_ context.Context) (bool, error) {
-		lock.RLock()
-		defer lock.RUnlock()
-		return count == 0, nil
-	}); err != nil {
-		t.Fatalf("expected the watcher to still be blocked before canceling the context: %v", err)
+	select {
+	case <-firstBatchFilled:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("timed out waiting for the first replay buffer to fill")
 	}
 
 	cancel()
 
 	select {
-	case _, ok := <-w.ResultChan():
-		if ok {
-			t.Fatal("expected ResultChan to be closed")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for ResultChan to close after context cancellation")
+	case <-processDone:
+	case <-secondBatchStarted:
+		close(allowSecondBatch)
+		t.Fatal("expected context cancellation to stop initial replay before fetching another buffer")
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("timed out waiting for processInterval to exit after context cancellation")
 	}
 
-	if err := wait.PollUntilContextTimeout(context.Background(), 10*time.Millisecond, 5*time.Second, true, func(_ context.Context) (bool, error) {
-		lock.RLock()
-		defer lock.RUnlock()
-		return count == 1, nil
-	}); err != nil {
-		t.Fatalf("expected forget() to be called once from processInterval cleanup after context cancellation: %v", err)
+	lock.RLock()
+	defer lock.RUnlock()
+	if count != 1 {
+		t.Fatalf("expected forget() to be called once from processInterval cleanup after context cancellation, got %d", count)
 	}
 }
 

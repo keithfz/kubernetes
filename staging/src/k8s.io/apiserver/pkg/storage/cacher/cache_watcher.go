@@ -466,6 +466,12 @@ func (c *cacheWatcher) processInterval(ctx context.Context, cacheInterval *watch
 
 	initEventCount := 0
 	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
 		event, err := cacheInterval.Next()
 		if err != nil {
 			// An error indicates that the cache interval
